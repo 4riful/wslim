@@ -1,4 +1,4 @@
-// wslim: finds what WSL can safely let go of, cleans it, and shrinks the virtual disks on C:.
+// wslim: finds what WSL can safely let go of, cleans it, and shrinks the virtual disks, on whatever drive they are.
 // The window (WPF). Scanning and cleaning live in Core.cs, shrinking in Compact.cs, shared with wslim-cli.exe (Cli.cs).
 // .NET Framework 4.8 (built into Windows 10/11), C# 5 so the compiler that ships with Windows can build it.
 using System;
@@ -496,6 +496,7 @@ namespace Wslim
             resultOutcome = r.Outcome;
             resultBanner = r.Banner;
             shrunk = r.Returned >= 0 && (r.Outcome == Outcome.Success || r.Outcome == Outcome.NoSpaceReclaimed);
+            Estimate.Record(r.Compact, Distros);
             if (r.Outcome == Outcome.RecoveryRequired) { EnterRecovery(r.RecoveryLines); return; }
             Render();
             SetBusy(false, resultBanner);
@@ -601,10 +602,13 @@ namespace Wslim
             var meta = new List<string>();
             if (d.Os != null) meta.Add(d.Os);
             meta.Add(d.Running ? "running" : "stopped");
+            if (d.Source != null && !d.Managed) meta.Add(d.Source);
             if (d.Managed) meta.Add("managed by its app, shrink only");
             if (d.Version == 1) meta.Add("WSL 1, no virtual disk");
             if (d.Sparse) meta.Add("sparse disk, Windows shrinks it itself");
             left.Children.Add(Text(string.Join(" · ", meta), "MUTED", 12));
+            var where = Place.Describe(d);
+            if (where != null) left.Children.Add(Text(where, "FAINT", 12));
             g.Children.Add(left);
 
             var right = new StackPanel { HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
@@ -617,11 +621,17 @@ namespace Wslim
                 right.Children.Add(line);
                 if (d.Used >= 0)
                 {
-                    long gap = Math.Max(0, d.FileSize - d.Used);
-                    var sub = new TextBlock { HorizontalAlignment = HorizontalAlignment.Right, FontSize = 12 };
-                    sub.Inlines.Add(new System.Windows.Documents.Run(Fmt.Size(d.Used) + " used · ") { Foreground = T.B("MUTED") });
-                    sub.Inlines.Add(new System.Windows.Documents.Run("up to " + Fmt.Size(gap) + " can be given back") { Foreground = T.B(gap > (1L << 30) ? "GOOD" : "MUTED") });
+                    long give = Estimate.Reclaimable(d);
+                    bool known = Estimate.Calibrated(d);
+                    var sub = new TextBlock { HorizontalAlignment = HorizontalAlignment.Right, FontSize = 12, Background = Brushes.Transparent };
+                    sub.Inlines.Add(new System.Windows.Documents.Run(Fmt.Size(d.Used) + " used by Linux · ") { Foreground = T.B("MUTED") });
+                    string say = give < 0 ? "" : give == 0 ? (known ? "compact, nothing to give back" : "little or nothing to give back")
+                               : (known ? "about " : "up to ") + Fmt.Size(give) + " can be given back";
+                    sub.Inlines.Add(new System.Windows.Documents.Run(say) { Foreground = T.B(give > (1L << 30) ? "GOOD" : "MUTED") });
                     right.Children.Add(sub);
+                    long over = d.FileSize - d.Used - Math.Max(0, give);
+                    if (over > (256L << 20))
+                        sub.ToolTip = Fmt.Size(over) + " of the disk file is filesystem overhead (ext4 journal, inode tables) and partly filled disk blocks.\nNo tool can give that part back.";
                 }
             }
             g.Children.Add(right);
@@ -705,8 +715,10 @@ namespace Wslim
                 long sel = picked.Sum(i => i.Bytes);
                 if (ShrinkChk.IsChecked == true)
                 {
-                    long reclaim = Distros.Where(d => d.HasDisk && !d.Sparse && d.Used >= 0 && d.FileSize > 0).Sum(d => Math.Max(0, d.FileSize - d.Used));
-                    Status.Text = string.Format("{0} selected · Windows gets back up to {1} after shrinking", Fmt.Size(sel), Fmt.Size(reclaim + sel));
+                    long reclaim = Distros.Sum(d => Math.Max(0, Estimate.Reclaimable(d)));
+                    Status.Text = reclaim + sel == 0 ? "Nothing selected · the disks are already compact"
+                                : string.Format("{0} selected · {2} gets back about {1} after shrinking", Fmt.Size(sel), Fmt.Size(reclaim + sel),
+                                    Place.Drives(Distros.Where(d => d.HasDisk && !d.Sparse)));
                 }
                 else Status.Text = string.Format("{0} selected · freed inside WSL only; the disk file on Windows keeps its size until you shrink it", Fmt.Size(sel));
             }

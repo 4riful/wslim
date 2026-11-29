@@ -18,8 +18,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("wslim")]
 [assembly: AssemblyProduct("wslim")]
 [assembly: AssemblyDescription("Clean WSL safely and shrink its disks")]
-[assembly: AssemblyVersion("1.2.3.0")]
-[assembly: AssemblyFileVersion("1.2.3.0")]
+[assembly: AssemblyVersion("1.2.4.0")]
+[assembly: AssemblyFileVersion("1.2.4.0")]
 
 namespace Wslim
 {
@@ -27,10 +27,12 @@ namespace Wslim
     class Distro
     {
         public string Name, BasePath, VhdPath, Os;
+        public string Source;   // how it was installed: "Microsoft Store", "imported" or null when unknown
         public string Error;   // why the last scan, preview or clean of this distro failed (null when it worked)
         public int Version;
         public bool Running, Managed, Sparse, Scanned;
         public long FileSize = -1, Used = -1;
+        public long Journal;   // bytes of the ext4 journal, 0 when unknown
         public List<Item> Items = new List<Item>();
         public List<string> Notes = new List<string>();
         public bool HasDisk { get { return VhdPath != null && File.Exists(VhdPath); } }
@@ -78,6 +80,8 @@ namespace Wslim
                         var vhd = k.GetValue("VhdFileName") as string ?? "ext4.vhdx";
                         int ver = 2; object v = k.GetValue("Version"); if (v is int) ver = (int)v;
                         var d = new Distro { Name = name, BasePath = basePath, Version = ver };
+                        // Store distros carry their package name; `wsl --import` and `wsl --install --location` ones do not.
+                        d.Source = string.IsNullOrEmpty(k.GetValue("PackageFamilyName") as string) ? "imported" : "Microsoft Store";
                         d.Managed = IsManagedName(name);
                         if (ver == 2 && basePath.Length > 0) d.VhdPath = Path.Combine(basePath, vhd);
                         list.Add(d);
@@ -312,6 +316,107 @@ namespace Wslim
         }
     }
 
+    // Where a disk file lives. Distros can be on any drive (Store default under %LOCALAPPDATA%, or wherever
+    // `wsl --import` / `--location` put them), so nothing in wslim assumes C:.
+    static class Place
+    {
+        // "D:" for a local path, or null.
+        public static string Drive(string path)
+        {
+            try { var r = Path.GetPathRoot(path); return string.IsNullOrEmpty(r) ? null : r.TrimEnd('\\'); }
+            catch { return null; }
+        }
+        // Free bytes on the drive that holds the file, or -1.
+        public static long FreeOn(string path)
+        {
+            try { return new DriveInfo(Path.GetPathRoot(path)).AvailableFreeSpace; }
+            catch { return -1; }
+        }
+        // "D:\WSL\Ubuntu · D: has 120 GB free"
+        public static string Describe(Distro d)
+        {
+            if (d.VhdPath == null) return null;
+            var dir = Path.GetDirectoryName(d.VhdPath);
+            var user = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (dir != null && dir.StartsWith(user, StringComparison.OrdinalIgnoreCase)) dir = "%LOCALAPPDATA%" + dir.Substring(user.Length);
+            long free = FreeOn(d.VhdPath); var drive = Drive(d.VhdPath);
+            return dir + (free >= 0 && drive != null ? " · " + drive + " has " + Fmt.Size(free) + " free" : "");
+        }
+        // "C:" or "C: and D:" for the drives the given disks are on.
+        public static string Drives(IEnumerable<Distro> disks)
+        {
+            var ds = disks.Where(d => d.VhdPath != null).Select(d => Drive(d.VhdPath)).Where(x => x != null)
+                          .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(x => x).ToList();
+            return ds.Count == 0 ? "Windows" : string.Join(" and ", ds);
+        }
+    }
+
+    // ------------------------------------------------------------------ how much a shrink can really give back
+    // "File size minus what Linux reports as used" overstates it: the ext4 journal, inode tables in use and partly
+    // filled VHDX blocks stay in the file whatever is done. So the estimate subtracts a floor: the gap that was left
+    // right after the last successful shrink of that disk (remembered in floor.tsv), or at least the journal.
+    static class Estimate
+    {
+        const long Noise = 200L << 20;   // below this, call the disk compact
+        static string FileName { get { return Path.Combine(Log.Dir, "floor.tsv"); } }
+
+        static Dictionary<string, long> Load()
+        {
+            var map = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                if (File.Exists(FileName))
+                    foreach (var l in File.ReadAllLines(FileName))
+                    {
+                        var f = l.Split('\t'); long v;
+                        if (f.Length >= 2 && long.TryParse(f[1], out v)) map[f[0]] = v;
+                    }
+            }
+            catch { }
+            return map;
+        }
+
+        public static bool Calibrated(Distro d)
+        {
+            return d.VhdPath != null && Load().ContainsKey(d.VhdPath);
+        }
+
+        // -1 = unknown. Otherwise the bytes a shrink is expected to return for this disk as it is now.
+        public static long Reclaimable(Distro d)
+        {
+            if (!d.HasDisk || d.Sparse || d.FileSize <= 0 || d.Used < 0) return -1;
+            long floor = d.Journal; long rec;
+            if (Load().TryGetValue(d.VhdPath, out rec)) floor = Math.Max(floor, rec);
+            long r = d.FileSize - d.Used - floor;
+            return r < Noise ? 0 : r;
+        }
+
+        // After a compaction that finished properly: what is left over now is what cannot be given back.
+        public static void Record(Distro d, long sizeAfter)
+        {
+            if (d.VhdPath == null || sizeAfter <= 0 || d.Used < 0) return;
+            try
+            {
+                var map = Load();
+                map[d.VhdPath] = Math.Max(0, sizeAfter - d.Used);
+                Directory.CreateDirectory(Log.Dir);
+                File.WriteAllLines(FileName, map.Select(kv => kv.Key + "\t" + kv.Value).ToArray(), Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        public static void Record(CompactResult res, IEnumerable<Distro> distros)
+        {
+            if (res == null) return;
+            foreach (var r in res.Disks)
+            {
+                if (r.Skipped || !(r.Outcome == Outcome.Success || r.Outcome == Outcome.NoSpaceReclaimed) || r.After <= 0) continue;
+                var d = distros.FirstOrDefault(x => x.VhdPath != null && string.Equals(x.VhdPath, r.Path, StringComparison.OrdinalIgnoreCase));
+                if (d != null) Record(d, r.After);
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ scan and clean (shrinking: Compact.cs)
     static class Core
     {
@@ -337,7 +442,7 @@ namespace Wslim
                     long b; long.TryParse(f[3], out b);
                     items.Add(new Item { Id = f[1], Tier = f[2], Bytes = b, Title = f[4], Why = f[5], Paths = f[6].Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries), Distro = dd });
                 }
-                else if (f[0] == "INFO" && f.Length >= 3) { if (f[1] == "used") long.TryParse(f[2], out used); else if (f[1] == "os") os = f[2]; }
+                else if (f[0] == "INFO" && f.Length >= 3) { if (f[1] == "used") long.TryParse(f[2], out used); else if (f[1] == "os") os = f[2]; else if (f[1] == "journal") { long j; if (long.TryParse(f[2], out j)) dd.Journal = j; } }
                 else if (f[0] == "NOTE" && f.Length >= 2) notes.Add(f[1]);
                 else if (f[0] == "ERR") { lock (said) said.Add(line.Substring(4).Trim()); Log.Write("  " + dd.Name + ": " + line.Substring(4)); }
                 else if (line.Trim().Length > 0) { lock (said) said.Add(line.Trim()); Log.Write("  " + dd.Name + ": " + line.Trim()); }

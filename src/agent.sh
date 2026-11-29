@@ -279,6 +279,11 @@ sum_image_sizes() { while IFS= read -r i; do docker image inspect --format '{{.S
 scan() {
   info used "$(df -Pk / | awk 'NR==2{print $3*1024}')"
   info os "$( (. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME") || uname -sr)"
+  # ext4 journal: always-written space that compaction can never give back (used for an honest estimate)
+  if has dumpe2fs; then
+    jb=$(dumpe2fs -h "$(df -P / | awk 'NR==2{print $1}')" 2>/dev/null | awk -F: '/^Total journal blocks/{gsub(/ /,"",$2);b=$2} /^Block size/{gsub(/ /,"",$2);s=$2} END{if(b>0&&s>0) printf "%.0f", b*s}')
+    [ -n "$jb" ] && info journal "$jb"
+  fi
   pkg_cache | while read -r id b dir cmd; do
     item "pkg-$id" safe "$b" "System package cache ($id)" "Downloaded system packages. Cleared with: $cmd" "$dir"
   done

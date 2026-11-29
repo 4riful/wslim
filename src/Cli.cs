@@ -233,7 +233,9 @@ Logs: {1}";
                 if (d.Managed) meta.Add("managed by its app, shrink only");
                 if (d.Version == 1) meta.Add("WSL 1, no virtual disk");
                 if (d.Sparse) meta.Add("sparse disk, Windows shrinks it itself");
-                long gap = d.FileSize >= 0 && d.Used >= 0 ? Math.Max(0, d.FileSize - d.Used) : -1;
+                long gap = Estimate.Reclaimable(d);
+                if (d.Source != null && !d.Managed) meta.Add(d.Source);
+                var where = Place.Describe(d); if (where != null) meta.Add(where.Replace(" · ", ", "));
                 rows.Add(new[] { d.Name, Size(d.FileSize), Size(d.Used), Size(gap), string.Join(", ", meta) });
             }
             Table(rows, new[] { false, true, true, true, false });
@@ -259,7 +261,7 @@ Logs: {1}";
             }
             if (list.Any(d => d.Scanned))
             {
-                long reclaim = list.Where(d => d.HasDisk && !d.Sparse && d.Used >= 0 && d.FileSize > 0).Sum(d => Math.Max(0, d.FileSize - d.Used));
+                long reclaim = list.Sum(d => Math.Max(0, Estimate.Reclaimable(d)));
                 Out.WriteLine();
                 Out.WriteLine(Text("Safe to clean: " + Size(safeAll) + ". To review: " + Size(reviewAll) + ". Shrinking gives Windows back about " + Size(reclaim + safeAll) + " after a safe clean."));
                 Muted(Out, "Next: wslim-cli clean --preview   (then: wslim-cli clean --shrink)");
@@ -321,6 +323,7 @@ Logs: {1}";
             if (shrink && !preview) Core.LogSparseSkipped(list);
             var r = Operation.Execute(new RealHost(), picked, preview, shrink, disks, Compact.CurrentMode(), Core.CleanDistro);
             Log.Sink = null;
+            if (!preview) Estimate.Record(r.Compact, list);
             if (preview) return r.ExitCode;
             Out.WriteLine();
             Out.WriteLine(Text(r.LogLine));
@@ -449,7 +452,7 @@ Logs: {1}";
             foreach (var d in list)
             {
                 sb.Append(firstD ? "\n" : ",\n"); firstD = false;
-                long gap = d.FileSize >= 0 && d.Used >= 0 ? Math.Max(0, d.FileSize - d.Used) : -1;
+                long gap = Estimate.Reclaimable(d);
                 sb.Append("    {\"name\": ").Append(J(d.Name))
                   .Append(", \"os\": ").Append(J(d.Os))
                   .Append(", \"wslVersion\": ").Append(d.Version)

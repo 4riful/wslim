@@ -23,7 +23,7 @@ wslim is a small Windows app that looks inside your WSL distros for space that c
 
 A WSL 2 distro lives in a virtual disk file (`ext4.vhdx`). The file grows as Linux writes data, but it never shrinks
 when you delete files inside Linux. After months of `npm install`, `pip install`, Docker builds and editor updates,
-the file on C: can be tens of GB larger than what Linux actually stores.
+the file on your Windows drive can be tens of GB larger than what Linux actually stores.
 
 Windows has no reliable automatic fix for this:
 
@@ -61,6 +61,17 @@ anything.
    that were running. This is the step that returns space to C:.
 
 The diagram source is [docs/how-it-works.excalidraw](docs/how-it-works.excalidraw).
+
+## What a shrink can and cannot give back
+
+The disk file is always somewhat larger than what Linux reports as used: the ext4 journal (often 1 GB), inode tables
+and partly filled disk blocks stay in the file whatever is done. wslim's estimate leaves that part out. After the
+first successful shrink of a disk it remembers what was left over, so the next estimate is "about X" or
+"compact, nothing to give back" instead of a number that can never be reached.
+
+Distros can live on any drive (the Store default under `%LOCALAPPDATA%`, or wherever `wsl --import` or
+`wsl --install --location` put them). wslim reads each location from the registry, shows the folder, how the distro
+was installed, and the free space on that drive.
 
 ## How it decides
 
