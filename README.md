@@ -2,13 +2,6 @@
 
 # wslim
 
-> [!IMPORTANT]
-> **Use v1.2.2 or later.** Versions up to v1.1.3 were withdrawn: their shrink step left the WSL disk attached to
-> Windows, and WSL then failed to start with `ERROR_SHARING_VIOLATION`. If that happened to you, run
-> `wsl --shutdown` and then `Dismount-DiskImage -ImagePath "C:\path\to\ext4.vhdx"` in an elevated PowerShell
-> (the disk was attached read-only; no data is lost). What went wrong and what changed:
-> [incident report](WSLIM_COMPACTION_INCIDENT_REPORT.md).
-
 <p align="center">
   <a href="https://github.com/4riful/wslim/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/4riful/wslim?cacheSeconds=300&v=122"></a>
   <a href="https://github.com/4riful/wslim/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/4riful/wslim/total?cacheSeconds=300&v=122"></a>
@@ -18,6 +11,8 @@
 </p>
 
 wslim is a small Windows app that looks inside your WSL distros for space that can safely be given back: package caches, build caches, old tool versions, old logs, Docker leftovers. It shows what it found, cleans what you tick, and then shrinks the WSL `.vhdx` disk files with `diskpart` so the space actually returns to your C: drive. It works with any WSL 2 distro (Ubuntu, Debian, Fedora, Arch, openSUSE, Alpine and others).
+
+<p align="center"><img src="assets/demo.gif" width="760" alt="wslim scanning a distro and listing what can be cleaned"></p>
 
 ## Why it exists
 
@@ -81,11 +76,6 @@ was installed, and the free space on that drive.
 
 The full list of rules is in [docs/RULES.md](docs/RULES.md).
 
-<p>
-  <img src="assets/scanning.png" width="49%" alt="Scanning">
-  <img src="assets/screenshot.png" width="49%" alt="Scan result">
-</p>
-
 ## Install
 
 ```powershell
@@ -102,6 +92,12 @@ Or download from the [latest release](../../releases/latest):
 - Windows 10 or 11 with WSL 2, any edition including Home.
 - .NET Framework 4.8 is built into Windows; nothing else to install. No installer.
 - No administrator rights, except the shrink step, which asks once through UAC.
+
+> [!NOTE]
+> Use v1.2.2 or later. Versions up to v1.1.3 were withdrawn because their shrink step could leave the WSL disk
+> attached to Windows. If that happened to you: `wsl --shutdown`, then
+> `Dismount-DiskImage -ImagePath "C:\path\to\ext4.vhdx"` in an elevated PowerShell (no data is lost).
+> Full write-up: [incident report](WSLIM_COMPACTION_INCIDENT_REPORT.md).
 
 ## Usage
 
@@ -173,6 +169,12 @@ From inside WSL, run `./build.sh`. It copies the sources to a temp folder on C: 
 ## Adding a rule
 
 The cleanup rules live in `src/agent.sh`, a POSIX `sh` script that runs inside each distro. See [docs/RULES.md](docs/RULES.md#how-to-add-a-rule).
+
+## Contributing
+
+The most useful contribution is a cleanup rule: tell wslim about a cache it does not know yet. There are
+[starter issues](../../issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22), and questions are welcome in
+[Discussions](../../discussions). If wslim gave you disk space back, a star helps other WSL users find it.
 
 ## License
 
