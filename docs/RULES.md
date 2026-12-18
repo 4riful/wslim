@@ -43,11 +43,12 @@ After every clean the agent runs `fstrim -av` (when available) so the freed bloc
 | `tscache` | TypeScript and Prisma caches (`~/.cache/typescript`, `~/.cache/prisma`) | deleted | downloaded again when needed |
 | `thumbs` | thumbnails (`~/.cache/thumbnails`) | deleted | regenerated when images are viewed |
 | `vscodelogs` | VS Code / Cursor server logs (`~/.vscode-server/data/logs`, `~/.cursor-server/data/logs`) | deleted | not needed; new logs are written |
-| `toolversions` | old Claude Code versions (`~/.local/share/claude/versions`, newest 2 folders kept), old VS Code / Cursor server builds (`~/.vscode-server/bin`, `~/.vscode-server/cli/servers`, `~/.cursor-server/...`, newest folder kept). Only folders count, and any build a running process uses is always kept | deleted | the newest versions are kept; an editor downloads its server again if needed |
+| `toolversions` | old Claude Code versions (`~/.local/share/claude/versions`, newest 2 folders kept), old VS Code / Cursor server builds (`~/.vscode-server/bin`, `~/.vscode-server/cli/servers`, `~/.cursor-server/...`, newest folder kept), old Codex releases (`~/.codex/packages/app-server-daemon/releases`, newest folder kept). Only folders count; any build a running process uses, and any build a symbolic link such as `current` points at, is always kept | deleted | the newest versions are kept; an editor downloads its server again if needed |
 | `journal` | systemd journal above 100 MB (`/var/log/journal`) | `journalctl --vacuum-size=100M` | not recoverable; the newest 100 MB are kept |
 | `coredumps` | crash dumps (`/var/lib/systemd/coredump/*`, `/var/crash/*`) | deleted | not needed |
 | `tmp` | files in `/tmp` and `/var/tmp` not modified, changed or read for 10+ days (files only; `systemd-private-*`, `tmux-*`, `.X11-unix` and names with newlines are skipped) | `find ... -exec rm -f {} +` | not needed |
 | `snaps` | disabled snap revisions kept after updates | `snap remove NAME --revision=REV` for each disabled revision | `snap revert NAME` is no longer possible; the current revision stays |
+| `ollama-dupes` | Ollama model files stored twice: the same `sha256-*` blob in the service folder (`/usr/share/ollama/.ollama/models/blobs`, `/var/lib/ollama/...`) and in `~/.ollama/models/blobs`, as separate files of the same size on one file system. Only copies in a home are changed, and only when the copy kept is readable by everyone | the home copy is compared byte for byte (`cmp`), then replaced by a hard link (`ln -f`) to the service copy | nothing is lost; both folders keep the model |
 | `docker-buildcache` | Docker build cache | `docker builder prune -af` | rebuilt on the next `docker build` (slower once) |
 | `docker-dangling` | untagged (`<none>`) Docker images | `docker image prune -f` | rebuilt by building again |
 
@@ -66,19 +67,21 @@ After every clean the agent runs `fstrim -av` (when available) so the freed bloc
 | `docker-unused` | Docker images no container (running or stopped) uses | `docker image prune -af` | `docker pull` or `docker build` again |
 | `docker-stopped` | stopped and created Docker containers | `docker container prune -f` | recreate with `docker run` / `docker compose up`; their named volumes stay |
 | `docker-anonvolumes` | unnamed Docker volumes no container (running or stopped) uses; they can hold database data from deleted containers | `docker volume rm ID`, only for the volumes listed in the scan, and only if still unused; done before any container is removed | not recoverable; named volumes are never touched |
+| `mysql-binlog` | MySQL / MariaDB binary logs of 50 MB and up: the files named in the server's `binlog.index` / `*-bin.index` in `/var/lib/mysql`. Offered only when wslim can log in (`/etc/mysql/debian.cnf`, else root over the socket); otherwise the scan prints a note with their size | `PURGE BINARY LOGS BEFORE NOW()` through the server, never `rm`; the log in use and all database files are kept | not recoverable; only replicas and point-in-time restore use them. On a dev machine, `disable_log_bin` in `mysqld.cnf` stops them growing |
+| `git-history` | `.git` folders of 200 MB and up (up to 4 levels deep in each home, hidden folders and `node_modules` skipped, and in non-system folders at the root of the disk such as `/Tools`) whose repository has a remote, no changes or untracked files, no stash, and no branch or tag commit missing from a remote. Checked again at clean time | deleted | `git clone` again; the files in the folder stay, but it is no longer a git repository |
 | `stale-node` | `node_modules` of projects with a `package.json` where nothing in the project changed for 60+ days (up to 6 levels deep in each home, hidden folders skipped) | deleted | `npm install` in the project |
 | `stale-venv` | `.venv` / `venv` (with `pyvenv.cfg`) of projects with `requirements.txt`, `pyproject.toml`, `setup.py` or `Pipfile` where nothing changed for 60+ days | deleted | recreate from the project's requirements |
 | `cache:PATH` | each other folder in `~/.cache` of 50 MB or more, one item per folder. Never offered: logins, shell history, keyrings, tokens, `gh`, `claude`, `pypoetry` (Poetry environments), `lm-studio` (models), `JetBrains`, and any name containing history, token, secret, cred, ssh, gnupg or session | deleted | that program recreates its cache; close it first |
 
 Docker rules are only offered for a Docker engine running inside the distro, when `docker info` answers within 8 seconds.
-If Docker is not running, or the engine is Docker Desktop's shared engine, the scan prints a note instead; Docker Desktop's
+If Docker is not running, the scan prints a note with the size of `/var/lib/docker` and `/var/lib/containerd` and how to start it; if the engine is Docker Desktop's shared engine, the scan prints a note instead; Docker Desktop's
 disk is only shrunk.
 
 ## Never touched
 
 - Docker named volumes, running containers, images used by any container
-- Databases (`/var/lib/postgresql`, `/var/lib/mysql`, and so on)
-- Project source and git data
+- Database files (`/var/lib/postgresql`, `/var/lib/mysql`, and so on). MySQL binary logs are only purged through the server
+- Project source, and git data of any repository with changes, a stash or unpushed commits
 - `~/.config`, `~/.ssh`, `~/.gnupg`, sessions and logins
 - Hidden folders in a home, except the exact cache paths listed above
 - Logins and tokens, even when stored under `~/.cache` (Hugging Face token, `gh`, Claude, SSH agent files)

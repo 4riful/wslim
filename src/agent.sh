@@ -12,8 +12,9 @@
 # Tiers:
 #   safe    rebuilds itself on demand (download caches, build caches, old tool versions)
 #   review  can be rebuilt, but costs time or bandwidth, or may be wanted; off by default
-# Never touched: Docker named volumes, databases, ~/.config, keys, project source, git data,
-#                logins and tokens.
+# Never touched: Docker named volumes, database files, ~/.config, keys, project source, logins and tokens.
+#                MySQL binary logs are only purged through the server itself; git history is only offered
+#                for repositories that are clean and fully pushed.
 #
 # Output, tab separated:  ITEM id tier bytes title why paths(;)  |  INFO key value  |  NOTE text  |  LOG text
 # POSIX sh with coreutils/findutils or busybox; each tool's own CLI only when it is installed.
@@ -181,8 +182,16 @@ old_versions() {
   ls -1t "$1" 2>/dev/null | while IFS= read -r v; do [ -d "$1/$v" ] && [ ! -L "$1/$v" ] && printf '%s\n' "$v"; done \
     | tail -n +$(( $2 + 1 )) | while IFS= read -r v; do
       in_use "$1/$v" && continue
+      linked "$1" "$v" && continue
       printf '%s\n' "$1/$v"
     done
+}
+linked() {  # true if a symbolic link next to the versions folder or inside it (such as "current") points at version $2
+  t=$(readlink -f "$1/$2")
+  for l in "${1%/*}"/* "$1"/*; do
+    [ -L "$l" ] && [ "$(readlink -f "$l")" = "$t" ] && return 0
+  done
+  return 1
 }
 in_use() {  # true if a running process runs from, or has open, something under the folder
   for p in /proc/[0-9]*; do
@@ -199,6 +208,7 @@ tool_versions_paths() {
     old_versions "$h/.vscode-server/cli/servers" 1
     old_versions "$h/.cursor-server/bin" 1
     old_versions "$h/.cursor-server/cli/servers" 1
+    old_versions "$h/.codex/packages/app-server-daemon/releases" 1
   done
 }
 
@@ -257,7 +267,9 @@ DOCKER=0
 docker_check() {
   has docker || return 0
   if ! timeout 8 docker info >/dev/null 2>&1; then
-    note "Docker is installed but not running, so Docker leftovers were not measured. Start Docker and scan again to include them."
+    [ "${1:-}" = scan ] || return 0
+    ds=$(printf '/var/lib/docker\n/var/lib/containerd\n' | size_of)
+    note "Docker is installed but not running, so its leftovers were not measured. Its images, containers and volumes take $(mb "$ds") (/var/lib/docker, /var/lib/containerd). Start Docker (sudo systemctl start docker) and scan again to clean unused images."
     return 0
   fi
   os=$(docker info --format '{{.OperatingSystem}}' 2>/dev/null)
@@ -274,6 +286,101 @@ unused_image_ids() {
   done
 }
 sum_image_sizes() { while IFS= read -r i; do docker image inspect --format '{{.Size}}' "$i" 2>/dev/null; done | awk '{s+=$1}END{print s+0}'; }
+mb() { echo "$(( $1 / 1048576 )) MB"; }
+
+# MySQL / MariaDB binary logs. Purged only through the server (PURGE BINARY LOGS), never deleted by hand,
+# so the server's index stays right and the log in use is kept. Database files are never touched.
+MYSQL_DATADIR=/var/lib/mysql
+mysql_cli() {  # SQL as the distro's maintenance account, else root over the socket
+  if [ -r /etc/mysql/debian.cnf ] && timeout 10 mysql --defaults-file=/etc/mysql/debian.cnf -NBe 'SELECT 1' >/dev/null 2>&1; then
+    timeout 60 mysql --defaults-file=/etc/mysql/debian.cnf -NBe "$1"
+  else
+    timeout 60 mysql -NBe "$1"
+  fi
+}
+binlog_files() {  # files named in the server's binlog index, one per line
+  for ix in "$MYSQL_DATADIR"/*.index; do
+    [ -f "$ix" ] || continue
+    case "${ix##*/}" in binlog.index|mysql-bin.index|*-bin.index) ;; *) continue;; esac
+    sed 's|^\./||' "$ix" | while IFS= read -r f; do
+      case "$f" in /*) p=$f;; *) p=$MYSQL_DATADIR/$f;; esac
+      [ -f "$p" ] && printf '%s\n' "$p"
+    done
+  done
+}
+binlog_scan() {
+  has mysql && [ -d "$MYSQL_DATADIR" ] || return 0
+  bf=$(binlog_files)
+  [ -n "$bf" ] || return 0
+  b=$(printf '%s\n' "$bf" | size_of)
+  [ "$b" -ge 52428800 ] || return 0
+  if mysql_cli 'SELECT 1' >/dev/null 2>&1; then
+    item mysql-binlog review "$b" "MySQL / MariaDB binary logs ($(printf '%s\n' "$bf" | wc -l | tr -d ' ') file$([ "$(printf '%s\n' "$bf" | wc -l)" -gt 1 ] && echo s))" \
+      "Change history the server keeps for replicas and point-in-time restore (30 days by default). Purged with PURGE BINARY LOGS; the log in use and all databases are kept. On a dev machine with no replicas, add disable_log_bin to mysqld.cnf so they stop growing." "$bf"
+  else
+    note "MySQL binary logs take $(mb "$b") in $MYSQL_DATADIR, but MySQL is not running or wslim cannot log in. Start MySQL and scan again to purge them. On a dev machine with no replicas, add disable_log_bin to mysqld.cnf so they stop growing."
+  fi
+}
+
+# Ollama models stored twice (the system service and a user each pulled them). Blob names are content
+# hashes; each extra copy is replaced by a hard link to the system copy, so both keep working.
+ollama_dirs() {
+  for d in /usr/share/ollama/.ollama/models/blobs /var/lib/ollama/.ollama/models/blobs /var/lib/ollama/models/blobs; do
+    [ -d "$d" ] && [ ! -L "$d" ] && printf '%s\n' "$d"
+  done
+  home_paths .ollama/models/blobs
+}
+ollama_dupes() {  # "copy<TAB>keep" for each blob that is a separate copy of one in an earlier folder
+  dirs=$(ollama_dirs)
+  printf '%s\n' "$dirs" | while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    for f in "$d"/sha256-*; do
+      [ -f "$f" ] && [ ! -L "$f" ] || continue
+      n=${f##*/}
+      k=$(printf '%s\n' "$dirs" | while IFS= read -r e; do
+        [ "$e" = "$d" ] && break
+        [ -f "$e/$n" ] && [ ! -L "$e/$n" ] && { printf '%s\n' "$e/$n"; break; }
+      done)
+      [ -n "$k" ] || continue
+      [ "$(stat -c %d:%i "$f")" = "$(stat -c %d:%i "$k")" ] && continue     # already one file
+      [ "$(stat -c %d "$f")" = "$(stat -c %d "$k")" ] || continue           # hard links need one file system
+      [ "$(stat -c %s "$f")" = "$(stat -c %s "$k")" ] || continue
+      [ -n "$(find "$k" -perm -004 2>/dev/null)" ] || continue             # the copy kept must be readable by everyone
+      printf '%s\t%s\n' "$f" "$k"
+    done
+  done
+}
+
+# Git history of repositories that are clean and fully pushed: nothing is lost that the remote does not have.
+# Searched in each home (hidden folders skipped) and in non-system folders at the root of the disk.
+git_roots() {
+  printf '%s' "$HOMES"
+  for d in /*; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    case "${d#/}" in bin|boot|dev|etc|home|lib|lib32|lib64|libx32|lost+found|media|mnt|proc|root|run|sbin|snap|srv|sys|tmp|usr|var|init|wslg) continue;; esac
+    printf '%s\n' "$d"
+  done
+}
+git_pushed() {  # true if the work tree at $1 has a remote, no changes, no stash and no unpushed commits
+  w=$1
+  [ -n "$(git -c safe.directory='*' -C "$w" remote 2>/dev/null)" ] || return 1
+  [ -z "$(git -c safe.directory='*' -C "$w" status --porcelain 2>/dev/null | head -n 1)" ] || return 1
+  [ -z "$(git -c safe.directory='*' -C "$w" stash list 2>/dev/null | head -n 1)" ] || return 1
+  [ -z "$(git -c safe.directory='*' -C "$w" log --branches --tags --not --remotes --oneline 2>/dev/null | head -n 1)" ] || return 1
+}
+git_history_paths() {
+  has git || return 0
+  git_roots | while IFS= read -r r; do
+    [ -n "$r" ] || continue
+    find "$r" -xdev -maxdepth 4 \( -path "*$NL*" -o -path "$r/.*" -o -name node_modules \) -prune -o \
+      -type d -name .git -prune -print 2>/dev/null
+  done | while IFS= read -r g; do
+    [ ! -L "$g" ] || continue
+    k=$(du -sk "$g" 2>/dev/null | cut -f1)
+    [ "${k:-0}" -ge 204800 ] || continue                 # 200 MB and up
+    git_pushed "${g%/.git}" && printf '%s\n' "$g"
+  done
+}
 
 # ------------------------------------------------------------------ scan
 scan() {
@@ -290,7 +397,7 @@ scan() {
   dirs_scan
   tv=$(tool_versions_paths)
   [ -n "$tv" ] && item toolversions safe "$(printf '%s\n' "$tv" | size_of)" "Old tool versions" \
-    "Older Claude Code and VS Code / Cursor server builds. The newest ones and any build in use are kept." "$tv"
+    "Older Claude Code, Codex and VS Code / Cursor server builds. The newest ones and any build in use are kept." "$tv"
   item journal safe "$(journal_excess)" "System journal" "System logs above 100 MB. The newest 100 MB are kept." "/var/log/journal"
   cd_=$(coredump_paths)
   [ -n "$cd_" ] && item coredumps safe "$(printf '%s\n' "$cd_" | size_of)" "Crash dumps" "Memory dumps from programs that crashed." "$cd_"
@@ -300,7 +407,7 @@ scan() {
     sn=$(snap list --all 2>/dev/null | awk '/disabled/{print "/var/lib/snapd/snaps/"$1"_"$3".snap"}')
     [ -n "$sn" ] && item snaps safe "$(printf '%s\n' "$sn" | size_of)" "Old snap revisions" "Disabled snap versions kept after updates." "$sn"
   fi
-  docker_check
+  docker_check scan
   if [ $DOCKER -eq 1 ]; then
     bc=$(docker system df --format '{{.Type}}|{{.Reclaimable}}' 2>/dev/null | awk -F'|' '$1=="Build Cache"{split($2,a," ");print a[1]}' | human_to_bytes)
     item docker-buildcache safe "$bc" "Docker build cache" "Layers left over from image builds. The next build takes longer once." "docker builder"
@@ -325,6 +432,13 @@ scan() {
   sv=$(printf '%s\n' "$st" | grep -v '/node_modules$' | grep .)
   [ -n "$sv" ] && item stale-venv review "$(printf '%s\n' "$sv" | size_of)" "Python environments of inactive projects" \
     "Projects with requirements or pyproject and no changes for 60+ days. Recreate the environment to restore." "$sv"
+  binlog_scan
+  od=$(ollama_dupes | cut -f1)
+  [ -n "$od" ] && item ollama-dupes safe "$(printf '%s\n' "$od" | size_of)" "Ollama models stored twice" \
+    "The same model files in the Ollama service folder and in a home folder. Each extra copy becomes a hard link to the other, so both keep working and the data is stored once." "$od"
+  gh_=$(git_history_paths)
+  [ -n "$gh_" ] && item git-history review "$(printf '%s\n' "$gh_" | size_of)" "Git history of clean, pushed repositories" \
+    "The .git folder of repositories of 200 MB and up with no changes, no stash and every commit on a remote. Your files stay; the folder is no longer a git repository. Clone it again to get the history back." "$gh_"
   other_cache_scan
   return 0
 }
@@ -375,6 +489,28 @@ clean() {
     st=$(stale_paths)
     want stale-node && { log "== node_modules of inactive projects"; remove_selected stale-node "$(printf '%s\n' "$st" | grep '/node_modules$')"; }
     want stale-venv && { log "== Python environments of inactive projects"; remove_selected stale-venv "$(printf '%s\n' "$st" | grep -v '/node_modules$')"; }
+  fi
+  if want mysql-binlog; then
+    log "== MySQL / MariaDB binary logs"
+    if [ -z "$(binlog_files)" ]; then log "    nothing to purge"
+    else run mysql_cli 'PURGE BINARY LOGS BEFORE NOW()'; fi
+  fi
+  if want ollama-dupes; then
+    log "== Ollama models stored twice"
+    ollama_dupes | while IFS="$TABC" read -r f k; do
+      case "$f" in /root/?*|/home/?*/?*) ;; *) log "refused (outside allowed folders): $f"; continue;; esac
+      if [ -n "$SEL" ] && ! selected ollama-dupes "$f"; then log "kept (not in your selection): $f"; continue; fi
+      cmp -s -- "$f" "$k" || { log "kept (content differs): $f"; continue; }
+      run ln -f -- "$k" "$f"
+    done
+  fi
+  if want git-history; then
+    log "== Git history of clean, pushed repositories"
+    git_history_paths | while IFS= read -r g; do
+      case "$g" in */.git) ;; *) continue;; esac
+      if [ -n "$SEL" ] && ! selected git-history "$g"; then log "kept (not in your selection): $g"; continue; fi
+      run rm -rf -- "$g"
+    done
   fi
   other_cache_clean
 
